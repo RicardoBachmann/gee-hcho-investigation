@@ -76,6 +76,29 @@ var radd_monthlyTapajos = raddProcessor.getMonthlyComposite(
 
 // === MAP-LAYERS  ===
 
+// Sentinel-2 RGB
+var s2_rgb = ee
+  .ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+  .filterDate("2024-09-01", "2024-10-01")
+  .filterBounds(AOI_TAPAJOS)
+  .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20))
+  .map(function (img) {
+    var qa = img.select("QA60");
+    var cloudBitMask = 1 << 10;
+    var cirrusBitMask = 1 << 11;
+
+    var cloudMask = qa
+      .bitwiseAnd(cloudBitMask)
+      .eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+    return img.updateMask(cloudMask).divide(10000);
+  })
+  .select(["B4", "B3", "B2"])
+  .mean()
+  .clip(AOI_TAPAJOS);
+
+Map.addLayer(s2_rgb, { min: 0.0, max: 0.3 }, "Sentinel 2 RGB - Sep.2024", true);
+
 // === Main Layers
 // Shows spatially where within the AOI the pixels lie above the baseline(2019-2023)
 
@@ -106,6 +129,12 @@ Map.addLayer(
   ndviProcessor.ndviAnomalyVis,
   "NDVI Anomaly Signals - Sep.2024",
   true,
+);
+Map.addLayer(
+  ndvi_monthlyTapajos,
+  ndviProcessor.ndviVis,
+  "NDVI Signals - Sep.2024",
+  false,
 );
 Map.addLayer(
   fire_monthlyTapajos,
@@ -148,6 +177,58 @@ Map.addLayer(
   Map.addLayer(ndvi_monthlyTapajos, ndviProcessor.ndviVis, "NDVI Tapajos - Sep.2024", false);
   */
 
+
+// === ANALYSIS ===
+
+// --- A1: Dahinter steckt deine Annahme aus der Methodik: Feuer setzt viel NO₂ frei, also muss der Ratio dort niedrig sein. A1 prüft das in drei Schritten:
+
+var firePixels = fire_monthlyTapajos.unmask(0).gt(0);
+var ratioAtFire = ratioSep2024.updateMask(firePixels);
+
+print('A1 Ratio at fire pixels:', ratioAtFire.reduceRegion({
+  reducer: ee.Reducer.mean().combine(ee.Reducer.percentile([25,50,75]), "", true),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+
+print('A1 Share of fire pixels with ratio > 25:', ratioAtFire.gt(25).reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+   
+// --- A2: AOI statistics 
+print('A2 NO2 anomaly percentiles:', no2_anomalyTapajos.reduceRegion({
+  reducer: ee.Reducer.minMax().combine(ee.Reducer.percentile([5,25,50,75,95,98]), "", true),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+
+print('A2 HCHO mean Sep 2024:', hcho_monthlyTapajos.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+
+print('A2 HCHO annomaly mean:', hcho_anomalyTapajos.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+
+print('A2 AOI % above HCHO threshold:', hcho_anomalyTapajos.gt(0.00015).reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: AOI_TAPAJOS, scale: 1113, maxPixels: 1e10
+}));
+
+
+print('A2 NDVI anomaly mean:', ndvi_anomalyTapajos.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: AOI_TAPAJOS, scale:50, maxPixels: 1e10
+}));
+   
+
+ 
+
+
+
+
+
 // === CHARTS ===
 
 aoiStats.buildAnnualChart(AOI_AMAZON, AOI_TAPAJOS);
@@ -163,3 +244,37 @@ aoiStats.buildMonthlyFirmsChart(AOI_AMAZON, AOI_TAPAJOS);
 
 aoiStats.buildYearlySeptemberNdviChart(AOI_TAPAJOS);
 aoiStats.buildYearlySeptemberRatioChart(AOI_TAPAJOS, ratioThreshold);
+
+
+// SAMPLING (Discriminator scatter plot)
+ var sampleStack = hcho_monthlyTapajos.rename('hcho')
+  .addBands(no2_monthlyTapajos.rename('no2'))
+  .addBands(hcho_anomalyTapajos.rename('hcho_anom'))
+  .addBands(ndvi_anomalyTapajos.rename('ndvi_anom'))
+  .addBands(firePixels.rename('fire'))
+  .addBands(radd_monthlyTapajos.unmask(0).gt(0).rename('radd'));
+ 
+ var samplePoints = sampleStack.sample({
+   region: AOI_TAPAJOS,
+   scale: 1113,
+   numPixels: 2000,
+   seed: 42,
+   dropNulls: false,
+   geometries: true
+ });
+ 
+ print('A3 First 5 points:', samplePoints.limit(5));
+ 
+ var samplePointsCoords = samplePoints.map(function(f) {
+   var coords = f.geometry().coordinates();
+   return f.set('lon', coords.get(0)).set('lat', coords.get(1));
+ });
+ 
+ print('Sample size:', samplePoints.size());
+ 
+ Export.table.toDrive({
+   collection: samplePointsCoords,
+   description: "pixel-sample-tapajos-2024-09",
+   fileFormat: 'CSV',
+   selectors: ['hcho', 'hcho_anom', 'no2', 'ndvi_anom', 'fire', 'radd', 'lon', 'lat']
+ });
